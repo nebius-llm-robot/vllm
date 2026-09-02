@@ -92,6 +92,15 @@ class CompletionRequest(OpenAIBaseModel):
     )
     allowed_token_ids: list[int] | None = None
     prompt_logprobs: int | None = None
+    prompt_logprob_token_ids: (
+        list[list[Annotated[int, Field(ge=0)]] | None] | None
+    ) = Field(
+        default=None,
+        description=(
+            "Token IDs whose prompt logprobs should be returned at each prompt "
+            "position after the first. A null row falls back to natural top-k."
+        ),
+    )
     logprob_token_ids: list[int] | None = Field(
         default=None,
         description=(
@@ -360,6 +369,8 @@ class CompletionRequest(OpenAIBaseModel):
         echo_without_generation = self.echo and self.max_tokens == 0
 
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
+        if self.prompt_logprob_token_ids is not None:
+            extra_args["prompt_logprob_token_ids"] = self.prompt_logprob_token_ids
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params

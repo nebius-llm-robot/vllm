@@ -115,6 +115,7 @@ def compute_topk_scores(
     expanded_idx_mapping: torch.Tensor | None = None,
     max_per_req_token_ids: int = 0,
     logits_mode: bool = False,
+    prompt_logprob_token_ids: torch.Tensor | None = None,
 ) -> LogprobsTensors:
     assert num_logprobs >= 0
     batch_size, vocab_size = logits.shape
@@ -124,6 +125,12 @@ def compute_topk_scores(
         logprob_token_ids = sampled_token_ids.unsqueeze(-1)
         if num_logprobs > 0:
             topk_indices = torch.topk(logits, num_logprobs, dim=-1).indices
+            if prompt_logprob_token_ids is not None:
+                topk_indices = torch.where(
+                    prompt_logprob_token_ids >= 0,
+                    prompt_logprob_token_ids,
+                    topk_indices,
+                )
             logprob_token_ids = torch.cat((logprob_token_ids, topk_indices), dim=1)
         if logits_mode:
             scores = logits.gather(-1, logprob_token_ids).to(torch.float32)

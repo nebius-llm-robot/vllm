@@ -22,6 +22,7 @@ class PromptLogprobsWorker:
         self.num_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=np.int32)
         # req_idx -> list of in-progress LogprobsTensors
         self.in_progress_prompt_logprobs: dict[str, list[LogprobsTensors]] = {}
+        self.prompt_logprob_token_ids: dict[str, list[list[int] | None]] = {}
 
     def add_request(self, req_id: str, req_idx: int, sampling_params: SamplingParams):
         uses_prompt_logprobs = sampling_params.prompt_logprobs is not None
@@ -29,9 +30,22 @@ class PromptLogprobsWorker:
         self.num_prompt_logprobs[req_idx] = sampling_params.prompt_logprobs or 0
         if uses_prompt_logprobs:
             self.in_progress_prompt_logprobs[req_id] = []
+            extra_args = sampling_params.extra_args or {}
+            if token_ids := extra_args.get("prompt_logprob_token_ids"):
+                expected_width = sampling_params.prompt_logprobs
+                if expected_width == -1 or any(
+                    row is not None and len(row) != expected_width
+                    for row in token_ids
+                ):
+                    raise ValueError(
+                        "Each prompt_logprob_token_ids row must contain exactly "
+                        "prompt_logprobs token IDs."
+                    )
+                self.prompt_logprob_token_ids[req_id] = token_ids
 
     def remove_request(self, req_id: str) -> None:
         self.in_progress_prompt_logprobs.pop(req_id, None)
+        self.prompt_logprob_token_ids.pop(req_id, None)
 
     def compute_prompt_logprobs(
         self,
@@ -69,7 +83,6 @@ class PromptLogprobsWorker:
             if np.any(requested_num_prompt_logprobs == -1)
             else int(requested_num_prompt_logprobs.max())
         )
-
         # Get the prompt logprobs token_ids.
         prompt_logprobs_token_ids = get_prompt_logprobs_token_ids(
             input_batch.num_tokens,
@@ -78,6 +91,26 @@ class PromptLogprobsWorker:
             num_computed_tokens,
             all_token_ids,
         )
+        prompt_logprob_token_ids = None
+        if any(
+            req_id in self.prompt_logprob_token_ids for req_id in input_batch.req_ids
+        ):
+            selected_token_ids = [
+                [-1] * max_num_prompt_logprobs
+                for _ in range(input_batch.num_tokens)
+            ]
+            for i, req_id in enumerate(input_batch.req_ids):
+                if rows := self.prompt_logprob_token_ids.get(req_id):
+                    start = input_batch.query_start_loc_np[i]
+                    row_offset = int(computed_prefill[i])
+                    for j, row in enumerate(rows[row_offset:], start=start):
+                        if j >= input_batch.query_start_loc_np[i + 1]:
+                            break
+                        if row is not None:
+                            selected_token_ids[j][: len(row)] = row
+            prompt_logprob_token_ids = torch.tensor(
+                selected_token_ids, dtype=torch.int64, device=hidden_states.device
+            )
         prompt_token_ids, prompt_logprobs, prompt_ranks = (
             compute_prompt_logprobs_with_chunking(
                 prompt_logprobs_token_ids,
@@ -85,6 +118,7 @@ class PromptLogprobsWorker:
                 logits_fn,
                 max_num_prompt_logprobs,
                 self.logprobs_mode,
+                prompt_logprob_token_ids,
             )
         )
 
@@ -202,6 +236,7 @@ def compute_prompt_logprobs_with_chunking(
     logits_fn: Callable[[torch.Tensor], torch.Tensor],
     num_prompt_logprobs: int,
     logprobs_mode: LogprobsMode = "raw_logprobs",
+    prompt_logprob_token_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Since materializing the full prompt logits can take too much memory,
     # we compute it in chunks.
@@ -225,6 +260,11 @@ def compute_prompt_logprobs_with_chunking(
             requested_num,
             prompt_token_ids[start_idx:end_idx],
             logits_mode=logits_mode,
+            prompt_logprob_token_ids=(
+                prompt_logprob_token_ids[start_idx:end_idx]
+                if prompt_logprob_token_ids is not None
+                else None
+            ),
         )
         token_ids.append(result.logprob_token_ids)
         scores.append(result.logprobs)
