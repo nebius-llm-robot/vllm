@@ -223,6 +223,9 @@ from vllm.v1.worker.cp_utils import (
 )
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
+from vllm.v1.worker.gpu.sample.prompt_logprob import (
+    get_selected_prompt_logprob_token_ids,
+)
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
@@ -727,6 +730,7 @@ class GPUModelRunner(
         # NOTE(rob): num_prompt_logprobs only includes reqs
         # that are currently in the prefill phase.
         self.num_prompt_logprobs: dict[str, int] = {}
+        self.prompt_logprob_token_ids: dict[str, list[list[int] | None]] = {}
 
         # Input Batch
         # NOTE(Chen): Ideally, we should initialize the input batch inside
@@ -1215,6 +1219,7 @@ class GPUModelRunner(
             req_state = self.requests.pop(req_id, None)
             self._on_request_state_removed(req_id, req_state)
             self.num_prompt_logprobs.pop(req_id, None)
+            self.prompt_logprob_token_ids.pop(req_id, None)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
@@ -1326,6 +1331,8 @@ class GPUModelRunner(
                     if sampling_params.prompt_logprobs == -1
                     else sampling_params.prompt_logprobs
                 )
+                if token_ids := get_selected_prompt_logprob_token_ids(sampling_params):
+                    self.prompt_logprob_token_ids[req_id] = token_ids
 
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
             if self.uses_mrope:
@@ -5773,7 +5780,12 @@ class GPUModelRunner(
             else:
                 scores = self.sampler.compute_logprobs(logits)
             token_ids, logprobs, ranks, *_ = self.sampler.gather_logprobs(
-                scores, num_prompt_logprobs, tgt_token_ids
+                scores,
+                num_prompt_logprobs,
+                tgt_token_ids,
+                top_logprob_token_ids=self._get_selected_prompt_token_ids(
+                    req_id, start_idx, num_logits, num_prompt_logprobs
+                ),
             )
 
             # Transfer GPU->CPU async.
@@ -5790,6 +5802,7 @@ class GPUModelRunner(
         # num_prompt_logprobs_dict.
         for req_id in completed_prefill_reqs:
             del num_prompt_logprobs_dict[req_id]
+            self.prompt_logprob_token_ids.pop(req_id, None)
             self.requests[req_id].in_progress_prompt_logprobs_cpu = None
 
         # Must synchronize the non-blocking GPU->CPU transfers.
@@ -5797,6 +5810,23 @@ class GPUModelRunner(
             self._sync_device()
 
         return prompt_logprobs_dict
+
+    def _get_selected_prompt_token_ids(
+        self,
+        req_id: str,
+        start_idx: int,
+        num_logits: int,
+        width: int,
+    ) -> torch.Tensor | None:
+        rows = self.prompt_logprob_token_ids.get(req_id)
+        if rows is None:
+            return None
+
+        selected_rows = []
+        for row_idx in range(start_idx, start_idx + num_logits):
+            row = rows[row_idx] if row_idx < len(rows) else None
+            selected_rows.append([-1] * width if row is None else row)
+        return torch.tensor(selected_rows, dtype=torch.int64, device=self.device)
 
     def _get_nans_in_logits(self, logits: torch.Tensor | None) -> dict[str, int]:
         """Count NaNs per request, reading the result back to the host.

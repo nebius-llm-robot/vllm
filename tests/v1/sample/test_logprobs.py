@@ -1293,6 +1293,31 @@ def test_prompt_logprobs_with_chunking_and_preemption():
         print(f"Test passed with {preemptions} preemptions")
 
 
+def test_prompt_logprob_token_ids_with_v1_model_runner(monkeypatch):
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    prompt_token_ids = [9707, 11, 12]
+    requested_token_ids = [[0, 1], [2, 3]]
+    sampling_params = SamplingParams(
+        temperature=0,
+        max_tokens=1,
+        prompt_logprobs=2,
+        extra_args={"prompt_logprob_token_ids": requested_token_ids},
+    )
+
+    with VllmRunner(MODEL, dtype=DTYPE, enforce_eager=True) as vllm_model:
+        outputs = vllm_model.llm.generate(
+            [{"prompt_token_ids": prompt_token_ids}], sampling_params
+        )
+
+    prompt_logprobs = outputs[0].prompt_logprobs
+    assert prompt_logprobs is not None
+    for row, expected_token_ids in zip(
+        prompt_logprobs[1:], requested_token_ids, strict=True
+    ):
+        assert row is not None
+        assert set(expected_token_ids).issubset(row)
+
+
 @large_gpu_mark(min_gb=24)
 def test_token_logprobs_large_batch_int64_row_offset():
     """Regression: logprob kernel row offset (row * vocab_size) must use int64.

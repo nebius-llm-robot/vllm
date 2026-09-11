@@ -13,6 +13,24 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 
 
+def get_selected_prompt_logprob_token_ids(
+    sampling_params: SamplingParams,
+) -> list[list[int] | None] | None:
+    token_ids = (sampling_params.extra_args or {}).get("prompt_logprob_token_ids")
+    if not token_ids:
+        return None
+
+    expected_width = sampling_params.prompt_logprobs
+    if expected_width == -1 or any(
+        row is not None and len(row) != expected_width for row in token_ids
+    ):
+        raise ValueError(
+            "Each prompt_logprob_token_ids row must contain exactly "
+            "prompt_logprobs token IDs."
+        )
+    return token_ids
+
+
 class PromptLogprobsWorker:
     def __init__(self, max_num_reqs: int, logprobs_mode: LogprobsMode = "raw_logprobs"):
         self.max_num_reqs = max_num_reqs
@@ -30,17 +48,7 @@ class PromptLogprobsWorker:
         self.num_prompt_logprobs[req_idx] = sampling_params.prompt_logprobs or 0
         if uses_prompt_logprobs:
             self.in_progress_prompt_logprobs[req_id] = []
-            extra_args = sampling_params.extra_args or {}
-            if token_ids := extra_args.get("prompt_logprob_token_ids"):
-                expected_width = sampling_params.prompt_logprobs
-                if expected_width == -1 or any(
-                    row is not None and len(row) != expected_width
-                    for row in token_ids
-                ):
-                    raise ValueError(
-                        "Each prompt_logprob_token_ids row must contain exactly "
-                        "prompt_logprobs token IDs."
-                    )
+            if token_ids := get_selected_prompt_logprob_token_ids(sampling_params):
                 self.prompt_logprob_token_ids[req_id] = token_ids
 
     def remove_request(self, req_id: str) -> None:
@@ -96,8 +104,7 @@ class PromptLogprobsWorker:
             req_id in self.prompt_logprob_token_ids for req_id in input_batch.req_ids
         ):
             selected_token_ids = [
-                [-1] * max_num_prompt_logprobs
-                for _ in range(input_batch.num_tokens)
+                [-1] * max_num_prompt_logprobs for _ in range(input_batch.num_tokens)
             ]
             for i, req_id in enumerate(input_batch.req_ids):
                 if rows := self.prompt_logprob_token_ids.get(req_id):

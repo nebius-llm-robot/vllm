@@ -311,6 +311,7 @@ class Sampler(nn.Module):
         logprobs: torch.Tensor,
         num_logprobs: int,
         token_ids: torch.Tensor,
+        top_logprob_token_ids: torch.Tensor | None = None,
     ) -> LogprobsTensors:
         """
         Gather logprobs for topk and sampled/prompt token.
@@ -324,6 +325,8 @@ class Sampler(nn.Module):
                      logprobs); 1D token ID tensor
                      with (num tokens) elements
                      Must be int64.
+          top_logprob_token_ids: token IDs to return instead of natural top-k
+                                 entries; negative IDs retain natural top-k.
 
         Returns:
           Top-k int indices tensor, (num tokens) x (num_logprobs + 1)
@@ -332,7 +335,14 @@ class Sampler(nn.Module):
         """
         assert token_ids.dtype == torch.int64
         # Find the topK values.
-        topk_logprobs, topk_indices = torch.topk(logprobs, num_logprobs, dim=-1)
+        topk_indices = torch.topk(logprobs, num_logprobs, dim=-1).indices
+        if top_logprob_token_ids is not None:
+            topk_indices = torch.where(
+                top_logprob_token_ids >= 0,
+                top_logprob_token_ids,
+                topk_indices,
+            )
+        topk_logprobs = logprobs.gather(-1, topk_indices)
 
         # Get with the logprob of the prompt or sampled token.
         token_ids = token_ids.unsqueeze(-1)
